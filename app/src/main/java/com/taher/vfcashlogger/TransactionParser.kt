@@ -1,61 +1,123 @@
 package com.taher.vfcashlogger
 
+import java.text.SimpleDateFormat
+import java.util.Locale
 import java.util.regex.Pattern
 
+/**
+ * يعتمد فقط على نمطين دقيقين مستخرجين من الرسائل الحقيقية لـ VF-Cash:
+ *
+ * ── تحويل ──────────────────────────────────────────────────
+ * تم تحويل 195 جنيه لرقم 01023941553 مصاريف الخدمة 1 جنيه
+ * رصيد حسابك فى فودافون كاش الحالي 90.19.
+ * تاريخ العملية 14:30 26-07-13 :
+ * رقم العملية 021679532590 :
+ *
+ * ── استلام ─────────────────────────────────────────────────
+ * تم استلام مبلغ 179.00 جنيه من 01017646564؛
+ * المسجل بإسم فاطمه لبيب فريد عراقى الطويل
+ * على رقم محفظتك 01039709963 بتاريخ 15:09 26-07-13.
+ * رصيدك الحالي: 269.19 جنيه
+ * رقم العملية: 021680501333
+ */
 object TransactionParser {
 
-    private val typeKeywords = linkedMapOf(
-        "استلام"    to listOf("استلمت", "تم استلام", "تم إيداع", "تم ايداع"),
-        "إرسال"    to listOf("تم إرسال", "تم ارسال", "تم تحويل"),
-        "سحب"      to listOf("تم سحب", "سحب نقدي"),
-        "شحن"      to listOf("تم شحن", "إعادة شحن", "شحن محفظت"),
-        "دفع/سداد" to listOf("تم دفع", "تم سداد", "سداد")
+    // نمط التحويل — يلتقط: المبلغ، رقم المستلم، الرصيد، الوقت، التاريخ، رقم العملية
+    private val TRANSFER_P = Pattern.compile(
+        "تم تحويل\\s+([\\d.]+)\\s+جنيه\\s+لرقم\\s+(\\d+)" +
+        ".*?" +
+        "رصيد حسابك\\s+(?:فى|في)\\s+فودافون كاش\\s+الحالي\\s+([\\d.]+)" +
+        ".*?" +
+        "تاريخ العملية\\s+(\\d{1,2}:\\d{2})\\s+(\\d{2}-\\d{2}-\\d{2})" +
+        ".*?" +
+        "رقم العملية\\s+(\\d+)",
+        Pattern.DOTALL
     )
 
-    private val amountPattern  = Pattern.compile("(?:بمبلغ|مبلغ|قيمتها|قيمته)?\\s*([\\d,]+\\.?\\d*)\\s*(?:جنيه|EGP|ج\\.م)")
-    private val balancePattern = Pattern.compile("(?:رصيدك(?:\\s*الحالي|\\s*الجديد)?|الرصيد(?:\\s*الحالي|\\s*المتاح)?)\\s*[:\\-]?\\s*([\\d,]+\\.?\\d*)\\s*(?:جنيه|EGP|ج\\.م)?")
-    private val refPattern     = Pattern.compile("(?:رقم العملية|رقم المرجع|Ref(?:erence)?(?:\\s*No\\.?)?|كود العملية)\\s*[:\\-]?\\s*([A-Za-z0-9]+)")
-    private val phonePattern   = Pattern.compile("\\b(01[0125][0-9]{8})\\b")
+    // نمط الاستلام — يلتقط: المبلغ، رقم المرسل، اسم المرسل، الوقت، التاريخ، الرصيد، رقم العملية
+    private val RECEIVE_P = Pattern.compile(
+        "تم استلام مبلغ\\s+([\\d.]+)\\s+جنيه\\s+من\\s+(\\d+)[؛;]?" +
+        "\\s*المسجل بإسم\\s+(.+?)\\s+على رقم محفظتك\\s+\\d+" +
+        "\\s+بتاريخ\\s+(\\d{1,2}:\\d{2})\\s+(\\d{2}-\\d{2}-\\d{2})" +
+        ".*?" +
+        "رصيدك الحالي:\\s*([\\d.]+)\\s+جنيه" +
+        ".*?" +
+        "رقم العملية:\\s*(\\d+)",
+        Pattern.DOTALL
+    )
 
+    // قائمة المرسلين المعتمدين من ڤودافون كاش
+    private val KNOWN_SENDERS = listOf("vf-cash", "vf cash", "vfcash", "vodafone", "ڤودافون", "فودافون")
+
+    /**
+     * يقبل الرسالة فقط إذا كانت من مرسل معتمد
+     * وتطابق أحد النمطين الدقيقين (تحويل أو استلام).
+     * يرفض كل رسائل ڤودافون الأخرى (عروض، تنبيهات، إلخ).
+     */
     fun isVodafoneCashMessage(sender: String, body: String): Boolean {
-        val senderLower = sender.lowercase()
-        val knownSenders = listOf("vodafone", "vfcash", "vf cash", "ڤودافون", "فودافون")
-        val containsKnownSender = knownSenders.any { senderLower.contains(it) }
-        val containsCashKeyword = body.contains("كاش") || body.contains("محفظت") || body.contains("Vodafone Cash")
-        val hasAmount = amountPattern.matcher(body).find()
-        return (containsKnownSender || containsCashKeyword) && hasAmount
+        val sl = sender.trim().lowercase()
+        if (KNOWN_SENDERS.none { sl == it || sl.contains(it) }) return false
+        return TRANSFER_P.matcher(body).find() || RECEIVE_P.matcher(body).find()
     }
 
     fun parse(sender: String, body: String, timestamp: Long): Transaction? {
-        val amountMatcher = amountPattern.matcher(body)
-        if (!amountMatcher.find()) return null
 
-        val amountStr = amountMatcher.group(1)?.replace(",", "") ?: return null
-        val amount = amountStr.toDoubleOrNull() ?: return null
-
-        var type = "غير معروف"
-        for ((label, keywords) in typeKeywords) {
-            if (keywords.any { body.contains(it) }) {
-                type = label; break
-            }
+        // ── محاولة تحويل ──────────────────────────────────
+        val tm = TRANSFER_P.matcher(body)
+        if (tm.find()) {
+            val amount    = tm.group(1)?.toDoubleOrNull() ?: return null
+            val recipient = tm.group(2) ?: ""
+            val balance   = tm.group(3)
+            val time      = tm.group(4) ?: ""
+            val date      = tm.group(5) ?: ""
+            val ref       = tm.group(6)
+            val ts        = parseTs(date, time) ?: timestamp
+            return Transaction(
+                id          = ts,
+                type        = "إرسال",
+                senderName  = recipient,
+                amount      = amount,
+                balance     = balance,
+                refNumber   = ref,
+                rawMessage  = body,
+                timestamp   = ts,
+                commission  = CommissionCalculator.calculate("إرسال", amount)
+            )
         }
 
-        val balance     = balancePattern.matcher(body).let { if (it.find()) it.group(1) else null }
-        val ref         = refPattern.matcher(body).let    { if (it.find()) it.group(1) else null }
-        val phone       = phonePattern.matcher(body).let  { if (it.find()) it.group(1) else null }
-        val senderName  = phone ?: sender.ifBlank { "ڤودافون كاش" }
-        val commission  = CommissionCalculator.calculate(type, amount)
+        // ── محاولة استلام ─────────────────────────────────
+        val rm = RECEIVE_P.matcher(body)
+        if (rm.find()) {
+            val amount      = rm.group(1)?.toDoubleOrNull() ?: return null
+            val senderPhone = rm.group(2) ?: ""
+            val senderName  = rm.group(3)?.trim() ?: ""
+            val time        = rm.group(4) ?: ""
+            val date        = rm.group(5) ?: ""
+            val balance     = rm.group(6)
+            val ref         = rm.group(7)
+            val ts          = parseTs(date, time) ?: timestamp
+            val displayName = if (senderName.isNotBlank()) "$senderPhone ($senderName)" else senderPhone
+            return Transaction(
+                id          = ts,
+                type        = "استلام",
+                senderName  = displayName,
+                amount      = amount,
+                balance     = balance,
+                refNumber   = ref,
+                rawMessage  = body,
+                timestamp   = ts,
+                commission  = CommissionCalculator.calculate("استلام", amount)
+            )
+        }
 
-        return Transaction(
-            id          = timestamp,
-            type        = type,
-            senderName  = senderName,
-            amount      = amount,
-            balance     = balance,
-            refNumber   = ref,
-            rawMessage  = body,
-            timestamp   = timestamp,
-            commission  = commission
-        )
+        return null
     }
+
+    /**
+     * يحوّل التاريخ والوقت المستخرجين من الرسالة إلى timestamp.
+     * الصيغة: "14:30" + "26-07-13" → yy-MM-dd HH:mm
+     */
+    private fun parseTs(date: String, time: String): Long? = try {
+        SimpleDateFormat("yy-MM-dd HH:mm", Locale.getDefault()).parse("$date $time")?.time
+    } catch (e: Exception) { null }
 }
